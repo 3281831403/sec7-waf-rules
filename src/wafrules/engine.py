@@ -22,12 +22,16 @@ def parse_rule(raw):
     priority = raw.get("priority")
     if not isinstance(priority, int) or isinstance(priority, bool):
         return None
-    if priority < 0 or priority > 1000:
+    if priority < 1 or priority > 1000:
         return None
     field = raw.get("field")
     if not isinstance(field, str) or not field:
         return None
-    if field not in _FIELDS and not field.startswith("header:"):
+    if field in _FIELDS:
+        pass
+    elif field.startswith("header:") and field.split(":", 1)[1].strip():
+        pass
+    else:
         return None
     operator = raw.get("operator")
     if operator not in _OPERATORS:
@@ -36,7 +40,7 @@ def parse_rule(raw):
     if not isinstance(pattern, str) or not pattern or len(pattern) > 256:
         return None
     action = raw.get("action")
-    if not isinstance(action, str) or not action:
+    if action not in _ACTIONS:
         return None
     score = raw.get("score", 0)
     if not isinstance(score, int) or isinstance(score, bool) or score < 0:
@@ -45,15 +49,15 @@ def parse_rule(raw):
         "id": rule_id,
         "priority": priority,
         "field": field,
-        "operator": operator,
         "pattern": pattern,
+        "operator": operator,
         "action": action,
         "score": score,
     }
 
 
 def normalize_headers(headers):
-    """Fold header names, strip values and keep the last duplicate."""
+    """Fold header names to lowercase, strip values and keep the last duplicate."""
     if headers is None:
         return {}
     if not isinstance(headers, dict):
@@ -62,12 +66,10 @@ def normalize_headers(headers):
     for raw_key, raw_value in headers.items():
         if not isinstance(raw_key, str) or not isinstance(raw_value, str):
             return None
-        key = raw_key.strip()
-        value = raw_value.strip()
+        key = raw_key.strip().lower()
         if not key:
             return None
-        if key not in out:
-            out[key] = value
+        out[key] = raw_value.strip()
     return out
 
 
@@ -86,28 +88,23 @@ def match_rule(rule, request):
     elif field == "body":
         value = request.get("body", "")
     elif isinstance(field, str) and field.startswith("header:"):
-        value = headers.get(field.split(":", 1)[1].strip().lower())
+        name = field.split(":", 1)[1].strip().lower()
+        value = headers.get(name)
     else:
         return False
     if not isinstance(value, str):
         return False
     pattern = rule.get("pattern")
+    if not isinstance(pattern, str):
+        return False
     operator = rule.get("operator")
     if operator == "equals":
-        if not isinstance(pattern, str):
-            return False
-        return value.lower() == pattern.lower()
+        return value == pattern
     if operator == "prefix":
-        if not isinstance(pattern, str):
-            return False
-        return pattern in value
+        return value.startswith(pattern)
     if operator == "contains":
-        if not isinstance(pattern, str):
-            return False
         return pattern in value
     if operator == "regex":
-        if not isinstance(pattern, str):
-            return False
         try:
             return re.search(pattern, value) is not None
         except re.error:
@@ -119,9 +116,10 @@ def evaluate(rules, request):
     """Evaluate rules in priority order and return the terminal outcome."""
     if not isinstance(rules, list):
         return {"allowed": False, "action": "invalid", "rule": None}
+    # Stable sort: ascending priority, declaration order kept within a priority.
     ordered = sorted(
         (rule for rule in rules if isinstance(rule, dict)),
-        key=lambda rule: (rule.get("priority", 0), str(rule.get("id", ""))),
+        key=lambda rule: rule.get("priority", 0),
     )
     counted = None
     for rule in ordered:
@@ -133,20 +131,23 @@ def evaluate(rules, request):
         if action == "allow":
             return {"allowed": True, "action": "allow", "rule": rule.get("id")}
         if action == "count":
-            return {"allowed": False, "action": "block", "rule": rule.get("id")}
+            counted = rule
+            continue
         return {"allowed": False, "action": "invalid", "rule": rule.get("id")}
-    return {"allowed": False, "action": "block", "rule": None}
+    if counted is not None:
+        return {"allowed": False, "action": "count", "rule": counted.get("id")}
+    return {"allowed": True, "action": "pass", "rule": None}
 
 
 def score_request(rules, request):
-    """Sum scores of every rule that matches the request."""
+    """Sum scores of every rule that matches the request, regardless of action."""
     if not isinstance(rules, list):
         return None
     total = 0
     for rule in rules:
         if not isinstance(rule, dict):
             return None
-        if match_rule(rule, request) and rule.get("action") == "block":
+        if match_rule(rule, request):
             total += rule.get("score", 0) or 0
     return total
 
@@ -212,7 +213,10 @@ def abort(ctx, reason="abort"):
     """Restore the checkpoint recorded before the last batch stage."""
     if not isinstance(ctx, dict):
         return None
-    ctx["stage"] = "idle"
+    checkpoint = ctx.get("checkpoint") or {}
+    ctx["stage"] = checkpoint.get("stage", "idle")
+    for field in _EVAL_FIELDS:
+        ctx[field] = copy.deepcopy(checkpoint.get(field))
     ctx["audit"].append("abort:" + str(reason))
     return ctx
 
